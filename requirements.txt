@@ -1,0 +1,6 @@
+# Core runtime dependencies
+SimpleITK
+SimpleITKUtilities
+numpy
+
+# Optional VTK-dependent tools can install `vtk` separately.
