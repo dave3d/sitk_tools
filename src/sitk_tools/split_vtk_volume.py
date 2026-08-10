@@ -339,11 +339,7 @@ def _is_vtk_native_input(input_file: str) -> bool:
     if not suffixes:
         return False
 
-    if suffixes[-1] in _VTK_NATIVE_EXTENSIONS:
-        return True
-
-    return suffixes[-2:] == [".nii", ".gz"] and ".nii.gz" in _VTK_NATIVE_EXTENSIONS
-
+    return suffixes[-1] in _VTK_NATIVE_EXTENSIONS
 
 def _read_with_simpleitk(input_file: str):
     """Read non-VTK input with SimpleITK and convert to vtkImageData."""
