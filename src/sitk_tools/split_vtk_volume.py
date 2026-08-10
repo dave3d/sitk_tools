@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -513,7 +514,11 @@ def _write_piece_grid_parallel(
     piece_extents: list[list[int]],
     jobs: int,
 ) -> None:
-    """Write piece files in parallel using multiple processes."""
+    """Write piece files in parallel using multiple processes.
+
+    Some HPC environments can terminate worker processes abruptly (for example,
+    due to memory pressure or fork/VTK runtime instability).
+    """
     workers = min(jobs, len(piece_extents))
     if workers <= 1:
         return
@@ -579,13 +584,21 @@ def split_vti(input_file: str, output_pvti: str, options: SplitOptions) -> None:
             "Writing pieces with "
             f"{min(options.jobs, len(piece_extents))} worker processes..."
         )
-        _write_piece_grid_parallel(
-            input_file,
-            str(output_path),
-            base_name,
-            piece_extents,
-            options.jobs,
-        )
+        try:
+            _write_piece_grid_parallel(
+                input_file,
+                str(output_path),
+                base_name,
+                piece_extents,
+                options.jobs,
+            )
+        except BrokenProcessPool as exc:
+            print(
+                "Warning: worker process terminated unexpectedly while writing "
+                "pieces in parallel. Falling back to serial writing. "
+                f"Original error: {exc}"
+            )
+            _write_piece_grid(source_data, output_path, base_name, piece_extents)
 
     header_geometry = _build_geometry_for_pvti_header(geometry, output_path, base_name)
 
