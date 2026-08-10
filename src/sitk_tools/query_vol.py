@@ -11,7 +11,12 @@
 
 import argparse
 import SimpleITK as sitk
-from . import histo
+
+try:
+    from . import histo
+except ImportError:
+    # Support direct script execution (for example: uv run path/to/query_vol.py).
+    import histo
 
 
 def compute_corners(img):

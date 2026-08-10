@@ -2,6 +2,8 @@
 # /// script
 # dependencies = [
 #   "vtk",
+#   "SimpleITK",
+#   "SimpleITKUtilities",
 # ]
 # ///
 
@@ -16,6 +18,8 @@ import os
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+import SimpleITK as sitk
+from SimpleITK.utilities import vtk as sitk_vtk
 import vtk
 
 
@@ -117,6 +121,39 @@ def _array_metadata(array) -> dict[str, str]:
     return metadata
 
 
+def _ensure_named_arrays(data_obj, prefix: str) -> None:
+    """Assign deterministic names to unnamed arrays for PVTI/Piece consistency."""
+    existing_names = {
+        data_obj.GetArray(i).GetName()
+        for i in range(data_obj.GetNumberOfArrays())
+        if data_obj.GetArray(i) is not None and data_obj.GetArray(i).GetName()
+    }
+
+    for idx in range(data_obj.GetNumberOfArrays()):
+        array = data_obj.GetArray(idx)
+        if array is None:
+            continue
+
+        name = array.GetName()
+        if name:
+            continue
+
+        candidate = f"{prefix}_{idx}"
+        suffix = 1
+        while candidate in existing_names:
+            candidate = f"{prefix}_{idx}_{suffix}"
+            suffix += 1
+
+        array.SetName(candidate)
+        existing_names.add(candidate)
+
+
+def _normalize_array_names(source_data) -> None:
+    """Ensure source point/cell arrays are named before writing pieces and PVTI."""
+    _ensure_named_arrays(source_data.GetPointData(), "PointArray")
+    _ensure_named_arrays(source_data.GetCellData(), "CellArray")
+
+
 def _build_data_section(parent, data_obj, section_tag: str) -> None:
     """Populate a PPointData/PCellData section with array descriptors."""
     section = ET.SubElement(parent, section_tag)
@@ -203,19 +240,63 @@ def _set_reader_filename(reader, input_file: str) -> bool:
     return False
 
 
+def _build_dicom_directory_reader(input_file: str):
+    """Create a DICOM directory reader when available."""
+    dicom_reader = getattr(vtk, "vtkDICOMImageReader", None)
+    if dicom_reader is None:
+        raise ValueError(
+            "Input is a directory, but vtkDICOMImageReader is not available "
+            "in this VTK build."
+        )
+
+    reader = dicom_reader()
+    reader.SetDirectoryName(input_file)
+    return reader
+
+
+def _preferred_reader_name(input_path: Path) -> str | None:
+    """Return preferred reader class name for a known file extension."""
+    lower_name = input_path.name.lower()
+    direct_reader_map = {
+        ".vti": "vtkXMLImageDataReader",
+        ".pvti": "vtkXMLPImageDataReader",
+        ".mha": "vtkMetaImageReader",
+        ".mhd": "vtkMetaImageReader",
+        ".nrrd": "vtkNrrdReader",
+        ".vtk": "vtkStructuredPointsReader",
+    }
+    if lower_name.endswith(".nii") or lower_name.endswith(".nii.gz"):
+        return "vtkNIFTIImageReader"
+    return direct_reader_map.get(input_path.suffix.lower())
+
+
+def _build_named_reader(reader_name: str, input_file: str):
+    """Instantiate and configure a named reader class if it can read input."""
+    reader_cls = getattr(vtk, reader_name, None)
+    if reader_cls is None:
+        return None
+
+    reader = reader_cls()
+    if not _set_reader_filename(reader, input_file):
+        return None
+
+    can_read_file = getattr(reader, "CanReadFile", None)
+    if callable(can_read_file) and can_read_file(input_file) == 0:
+        return None
+
+    return reader
+
+
 def _build_image_reader(input_file: str):
     """Create a reader for any 3D image format supported by this VTK build."""
     if os.path.isdir(input_file):
-        dicom_reader = getattr(vtk, "vtkDICOMImageReader", None)
-        if dicom_reader is None:
-            raise ValueError(
-                "Input is a directory, but vtkDICOMImageReader is not available "
-                "in this VTK build."
-            )
+        return _build_dicom_directory_reader(input_file)
 
-        reader = dicom_reader()
-        reader.SetDirectoryName(input_file)
-        return reader
+    preferred_name = _preferred_reader_name(Path(input_file))
+    if preferred_name is not None:
+        preferred_reader = _build_named_reader(preferred_name, input_file)
+        if preferred_reader is not None:
+            return preferred_reader
 
     factory = vtk.vtkImageReader2Factory()
     reader = factory.CreateImageReader2(input_file)
@@ -236,19 +317,9 @@ def _build_image_reader(input_file: str):
     ]
 
     for reader_name in fallback_reader_names:
-        reader_cls = getattr(vtk, reader_name, None)
-        if reader_cls is None:
-            continue
-
-        candidate = reader_cls()
-        if not _set_reader_filename(candidate, input_file):
-            continue
-
-        can_read_file = getattr(candidate, "CanReadFile", None)
-        if callable(can_read_file) and can_read_file(input_file) == 0:
-            continue
-
-        return candidate
+        candidate = _build_named_reader(reader_name, input_file)
+        if candidate is not None:
+            return candidate
 
     raise ValueError(
         "Could not determine a VTK reader for input file. "
@@ -256,6 +327,50 @@ def _build_image_reader(input_file: str):
         "(for example: .vti, .mhd/.mha, .nii/.nii.gz, .nrrd, .vtk), "
         "or pass a directory containing a DICOM series."
     )
+
+
+_VTK_NATIVE_EXTENSIONS = {".vti", ".vtk", ".pvti"}
+
+
+def _is_vtk_native_input(input_file: str) -> bool:
+    """Return True when input should be read through VTK readers."""
+    path = Path(input_file)
+    suffixes = [s.lower() for s in path.suffixes]
+    if not suffixes:
+        return False
+
+    return suffixes[-1] in _VTK_NATIVE_EXTENSIONS
+
+def _read_with_simpleitk(input_file: str):
+    """Read non-VTK input with SimpleITK and convert to vtkImageData."""
+    try:
+            series_ids = sitk.ImageSeriesReader.GetGDCMSeriesIDs(input_file)
+            series_files = (
+                sitk.ImageSeriesReader.GetGDCMSeriesFileNames(input_file, series_ids[0])
+                if series_ids
+                else []
+            )
+            if not series_files:
+                raise RuntimeError(
+                    f"No DICOM series files found in directory: {input_file}"
+                )
+            sitk_image = sitk.ReadImage(series_files)
+        else:
+            sitk_image = sitk.ReadImage(input_file)
+    except RuntimeError as exc:
+        raise RuntimeError(f"Failed to read input image with SimpleITK: {input_file}") from exc
+
+    return sitk_vtk.sitk2vtk(sitk_image)
+
+
+def _read_source_data(input_file: str):
+    """Read input as vtkImageData, using SITK conversion for non-VTK files."""
+    if _is_vtk_native_input(input_file):
+        reader = _build_image_reader(input_file)
+        reader.Update()
+        return reader.GetOutput()
+
+    return _read_with_simpleitk(input_file)
 
 
 def _extract_geometry(source_data) -> ImageGeometry:
@@ -305,6 +420,15 @@ def _build_piece_extents(geometry: ImageGeometry, options: SplitOptions) -> list
     return _piece_extent_grid(x_intervals, y_intervals, z_intervals)
 
 
+def _extent_dimensions(extent: list[int]) -> tuple[int, int, int]:
+    """Return voxel dimensions for an inclusive VTK extent."""
+    return (
+        extent[1] - extent[0] + 1,
+        extent[3] - extent[2] + 1,
+        extent[5] - extent[4] + 1,
+    )
+
+
 def _write_piece(source_data, extent: list[int], piece_filename: Path) -> None:
     """Extract and write a single VTI sub-volume for the given extent."""
     extract = vtk.vtkExtractVOI()
@@ -340,6 +464,11 @@ def _write_piece_grid(
     """Write all VTI piece files from precomputed extents."""
     for piece_id, extent in enumerate(piece_extents):
         piece_filename = output_path.with_name(f"{base_name}_{piece_id}.vti")
+        dims = _extent_dimensions(extent)
+        print(
+            f"Writing piece {piece_id} extent {extent} dims {dims} "
+            f"-> {piece_filename}"
+        )
         _write_piece(source_data, extent, piece_filename)
 
 
@@ -360,14 +489,19 @@ def _write_piece_batch(
     jobs: list[tuple[int, list[int]]],
 ) -> None:
     """Worker entrypoint: read input once and write a batch of piece files."""
-    reader = _build_image_reader(input_file)
-    reader.Update()
-    source_data = reader.GetOutput()
+    source_data = _read_source_data(input_file)
+    _normalize_array_names(source_data)
     _validate_source_data(source_data, input_file)
 
     output_path = Path(output_pvti).resolve()
     for piece_id, extent in jobs:
         piece_filename = output_path.with_name(f"{base_name}_{piece_id}.vti")
+        dims = _extent_dimensions(extent)
+        print(
+            "Writing piece "
+            f"{piece_id} extent {extent} dims {dims} -> {piece_filename} "
+            f"(worker pid {os.getpid()})"
+        )
         _write_piece(source_data, extent, piece_filename)
 
 
@@ -393,14 +527,38 @@ def _write_piece_grid_parallel(
             future.result()
 
 
+def _build_geometry_for_pvti_header(
+    source_geometry: ImageGeometry,
+    output_path: Path,
+    base_name: str,
+) -> ImageGeometry:
+    """Use the first written piece arrays for PVTI metadata consistency."""
+    first_piece = output_path.with_name(f"{base_name}_0.vti")
+    if not first_piece.exists():
+        raise RuntimeError(f"Expected first piece file was not written: {first_piece}")
+
+    reader = vtk.vtkXMLImageDataReader()
+    reader.SetFileName(str(first_piece))
+    reader.Update()
+    piece_data = reader.GetOutput()
+    if piece_data is None:
+        raise RuntimeError(f"Failed to read first piece for PVTI metadata: {first_piece}")
+
+    return ImageGeometry(
+        global_extent=source_geometry.global_extent,
+        origin=source_geometry.origin,
+        spacing=source_geometry.spacing,
+        point_data=piece_data.GetPointData(),
+        cell_data=piece_data.GetCellData(),
+    )
+
+
 def split_vti(input_file: str, output_pvti: str, options: SplitOptions) -> None:
     """Split a 3D image into a grid of sub-volumes and write a matching PVTI."""
     options.validate()
 
-    reader = _build_image_reader(input_file)
-    reader.Update()
-
-    source_data = reader.GetOutput()
+    source_data = _read_source_data(input_file)
+    _normalize_array_names(source_data)
     _validate_source_data(source_data, input_file)
 
     geometry = _extract_geometry(source_data)
@@ -428,9 +586,11 @@ def split_vti(input_file: str, output_pvti: str, options: SplitOptions) -> None:
             options.jobs,
         )
 
+    header_geometry = _build_geometry_for_pvti_header(geometry, output_path, base_name)
+
     write_pvti_header(
         str(output_path),
-        geometry,
+        header_geometry,
         piece_extents,
         base_name,
     )
