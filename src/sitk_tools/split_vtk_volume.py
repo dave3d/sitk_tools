@@ -344,6 +344,7 @@ def _is_vtk_native_input(input_file: str) -> bool:
 def _read_with_simpleitk(input_file: str):
     """Read non-VTK input with SimpleITK and convert to vtkImageData."""
     try:
+        if os.path.isdir(input_file):
             series_ids = sitk.ImageSeriesReader.GetGDCMSeriesIDs(input_file)
             series_files = (
                 sitk.ImageSeriesReader.GetGDCMSeriesFileNames(input_file, series_ids[0])
