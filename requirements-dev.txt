@@ -1,0 +1,8 @@
+-r requirements.txt
+
+# Development and test tools
+pytest
+pylint
+
+# Optional dependency used by VTK-based scripts and related tests
+vtk
