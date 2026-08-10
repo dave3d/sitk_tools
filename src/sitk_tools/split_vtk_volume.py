@@ -240,21 +240,22 @@ def _set_reader_filename(reader, input_file: str) -> bool:
     return False
 
 
-def _build_image_reader(input_file: str):
-    """Create a reader for any 3D image format supported by this VTK build."""
-    if os.path.isdir(input_file):
-        dicom_reader = getattr(vtk, "vtkDICOMImageReader", None)
-        if dicom_reader is None:
-            raise ValueError(
-                "Input is a directory, but vtkDICOMImageReader is not available "
-                "in this VTK build."
-            )
+def _build_dicom_directory_reader(input_file: str):
+    """Create a DICOM directory reader when available."""
+    dicom_reader = getattr(vtk, "vtkDICOMImageReader", None)
+    if dicom_reader is None:
+        raise ValueError(
+            "Input is a directory, but vtkDICOMImageReader is not available "
+            "in this VTK build."
+        )
 
-        reader = dicom_reader()
-        reader.SetDirectoryName(input_file)
-        return reader
+    reader = dicom_reader()
+    reader.SetDirectoryName(input_file)
+    return reader
 
-    input_path = Path(input_file)
+
+def _preferred_reader_name(input_path: Path) -> str | None:
+    """Return preferred reader class name for a known file extension."""
     lower_name = input_path.name.lower()
     direct_reader_map = {
         ".vti": "vtkXMLImageDataReader",
@@ -265,18 +266,37 @@ def _build_image_reader(input_file: str):
         ".vtk": "vtkStructuredPointsReader",
     }
     if lower_name.endswith(".nii") or lower_name.endswith(".nii.gz"):
-        reader_name = "vtkNIFTIImageReader"
-    else:
-        reader_name = direct_reader_map.get(input_path.suffix.lower())
+        return "vtkNIFTIImageReader"
+    return direct_reader_map.get(input_path.suffix.lower())
 
-    if reader_name is not None:
-        reader_cls = getattr(vtk, reader_name, None)
-        if reader_cls is not None:
-            reader = reader_cls()
-            if _set_reader_filename(reader, input_file):
-                can_read_file = getattr(reader, "CanReadFile", None)
-                if not callable(can_read_file) or can_read_file(input_file) != 0:
-                    return reader
+
+def _build_named_reader(reader_name: str, input_file: str):
+    """Instantiate and configure a named reader class if it can read input."""
+    reader_cls = getattr(vtk, reader_name, None)
+    if reader_cls is None:
+        return None
+
+    reader = reader_cls()
+    if not _set_reader_filename(reader, input_file):
+        return None
+
+    can_read_file = getattr(reader, "CanReadFile", None)
+    if callable(can_read_file) and can_read_file(input_file) == 0:
+        return None
+
+    return reader
+
+
+def _build_image_reader(input_file: str):
+    """Create a reader for any 3D image format supported by this VTK build."""
+    if os.path.isdir(input_file):
+        return _build_dicom_directory_reader(input_file)
+
+    preferred_name = _preferred_reader_name(Path(input_file))
+    if preferred_name is not None:
+        preferred_reader = _build_named_reader(preferred_name, input_file)
+        if preferred_reader is not None:
+            return preferred_reader
 
     factory = vtk.vtkImageReader2Factory()
     reader = factory.CreateImageReader2(input_file)
@@ -297,19 +317,9 @@ def _build_image_reader(input_file: str):
     ]
 
     for reader_name in fallback_reader_names:
-        reader_cls = getattr(vtk, reader_name, None)
-        if reader_cls is None:
-            continue
-
-        candidate = reader_cls()
-        if not _set_reader_filename(candidate, input_file):
-            continue
-
-        can_read_file = getattr(candidate, "CanReadFile", None)
-        if callable(can_read_file) and can_read_file(input_file) == 0:
-            continue
-
-        return candidate
+        candidate = _build_named_reader(reader_name, input_file)
+        if candidate is not None:
+            return candidate
 
     raise ValueError(
         "Could not determine a VTK reader for input file. "

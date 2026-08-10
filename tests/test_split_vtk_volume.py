@@ -1,14 +1,14 @@
 """Tests for split_vtk_volume.py reader routing and regression coverage."""
+# pylint: disable=missing-function-docstring,missing-class-docstring,protected-access,wrong-import-position
 
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import pytest
 import SimpleITK as sitk
-import vtk
 
 # split_vtk_volume depends on VTK at import time.
-pytest.importorskip("vtk")
+vtk = pytest.importorskip("vtk")
 
 from sitk_tools import split_vtk_volume as svv
 
