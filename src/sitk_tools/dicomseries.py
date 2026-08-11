@@ -128,24 +128,59 @@ def process_series(
     sitk.WriteImage(img, outname, useCompression=True)
 
 
+def get_series_ids(
+    isr: sitk.ImageSeriesReader,
+    dirname: str,
+    recursive: bool,
+) -> tuple[str, ...]:
+    """Return series IDs for a directory, honoring recursive mode when supported."""
+    if recursive:
+        # Newer SimpleITK builds expose recursive scanning on series ID lookup.
+        try:
+            return tuple(isr.GetGDCMSeriesIDs(dirname, False, True, False))
+        except TypeError:
+            pass
+
+    return tuple(isr.GetGDCMSeriesIDs(dirname))
+
+
+def discover_series(
+    isr: sitk.ImageSeriesReader,
+    dirname: str,
+    recursive: bool,
+) -> list[tuple[str, str]]:
+    """Discover (series_id, directory) pairs to process."""
+    search_dirs = [dirname]
+    if recursive:
+        search_dirs = [root for root, _, _ in os.walk(dirname)]
+
+    discovered: list[tuple[str, str]] = []
+    for search_dir in search_dirs:
+        series_ids = get_series_ids(isr, search_dir, False)
+        for series_id in series_ids:
+            discovered.append((series_id, search_dir))
+
+    return discovered
+
+
 def scan_directory(dirname: str, args: argparse.Namespace) -> None:
     """Scan a single directory for DICOM series and optionally convert them."""
     print(f"\nDirectory: {dirname}")
     isr = sitk.ImageSeriesReader()
-    series_ids = isr.GetGDCMSeriesIDs(dirname)
+    series_entries = discover_series(isr, dirname, args.recursive)
 
-    print(f"\nSeries IDs ({len(series_ids)} found)")
-    for s in series_ids:
-        print(f"  {s}")
+    print(f"\nSeries IDs ({len(series_entries)} found)")
+    for series_id, series_dir in series_entries:
+        print(f"  {series_id}  @ {series_dir}")
     print()
 
-    for s in series_ids:
-        fnames = isr.GetGDCMSeriesFileNames(dirname, s, False, args.recursive, False)
-        print(f"\nSeries: {s}  ({len(fnames)} files)")
+    for series_id, series_dir in series_entries:
+        fnames = isr.GetGDCMSeriesFileNames(series_dir, series_id, False, False, False)
+        print(f"\nSeries: {series_id}  ({len(fnames)} files)  from {series_dir}")
         logging.debug("  Files: %s", fnames)
 
         if args.convert and len(fnames) >= args.thickness:
-            process_series(isr, s, fnames, dirname, args)
+            process_series(isr, series_id, fnames, dirname, args)
         elif args.dict and len(fnames) >= args.thickness:
             dump_metadata_from_file(fnames[0])
 
