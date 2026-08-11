@@ -342,7 +342,30 @@ def _is_vtk_native_input(input_file: str) -> bool:
 
     return suffixes[-1] in _VTK_NATIVE_EXTENSIONS
 
-def _read_with_simpleitk(input_file: str):
+def _extract_subvolume(source_data, extent: list[int]):
+    """Extract an extent from vtkImageData and keep global extent coordinates."""
+    extract = vtk.vtkExtractVOI()
+    extract.SetInputData(source_data)
+    extract.SetVOI(extent)
+    extract.Update()
+
+    change_info = vtk.vtkImageChangeInformation()
+    change_info.SetInputConnection(extract.GetOutputPort())
+    change_info.SetOutputExtentStart(extent[0], extent[2], extent[4])
+    change_info.Update()
+    return change_info.GetOutput()
+
+
+def _set_extent_start(source_data, extent_start: tuple[int, int, int]):
+    """Shift output extent start while preserving voxel values and spacing."""
+    change_info = vtk.vtkImageChangeInformation()
+    change_info.SetInputData(source_data)
+    change_info.SetOutputExtentStart(*extent_start)
+    change_info.Update()
+    return change_info.GetOutput()
+
+
+def _read_with_simpleitk(input_file: str, extent: list[int] | None = None):
     """Read non-VTK input with SimpleITK and convert to vtkImageData."""
     try:
         if os.path.isdir(input_file):
@@ -357,22 +380,48 @@ def _read_with_simpleitk(input_file: str):
                     f"No DICOM series files found in directory: {input_file}"
                 )
             sitk_image = sitk.ReadImage(series_files)
+            if extent is not None:
+                index = [extent[0], extent[2], extent[4]]
+                size = [
+                    extent[1] - extent[0] + 1,
+                    extent[3] - extent[2] + 1,
+                    extent[5] - extent[4] + 1,
+                ]
+                sitk_image = sitk.RegionOfInterest(sitk_image, size=size, index=index)
         else:
-            sitk_image = sitk.ReadImage(input_file)
+            if extent is None:
+                sitk_image = sitk.ReadImage(input_file)
+            else:
+                reader = sitk.ImageFileReader()
+                reader.SetFileName(input_file)
+                reader.ReadImageInformation()
+                reader.SetExtractIndex([extent[0], extent[2], extent[4]])
+                reader.SetExtractSize([
+                    extent[1] - extent[0] + 1,
+                    extent[3] - extent[2] + 1,
+                    extent[5] - extent[4] + 1,
+                ])
+                sitk_image = reader.Execute()
     except RuntimeError as exc:
         raise RuntimeError(f"Failed to read input image with SimpleITK: {input_file}") from exc
 
-    return sitk_vtk.sitk2vtk(sitk_image)
+    vtk_image = sitk_vtk.sitk2vtk(sitk_image)
+    if extent is not None:
+        return _set_extent_start(vtk_image, (extent[0], extent[2], extent[4]))
+    return vtk_image
 
 
-def _read_source_data(input_file: str):
+def _read_source_data(input_file: str, extent: list[int] | None = None):
     """Read input as vtkImageData, using SITK conversion for non-VTK files."""
     if _is_vtk_native_input(input_file):
         reader = _build_image_reader(input_file)
         reader.Update()
-        return reader.GetOutput()
+        source_data = reader.GetOutput()
+        if extent is not None:
+            return _extract_subvolume(source_data, extent)
+        return source_data
 
-    return _read_with_simpleitk(input_file)
+    return _read_with_simpleitk(input_file, extent=extent)
 
 
 def _extract_geometry(source_data) -> ImageGeometry:
@@ -478,10 +527,28 @@ def _partition_piece_jobs(
     piece_extents: list[list[int]], workers: int
 ) -> list[list[tuple[int, list[int]]]]:
     """Partition piece IDs/extents into batches for parallel workers."""
-    batches: list[list[tuple[int, list[int]]]] = [[] for _ in range(workers)]
-    for piece_id, extent in enumerate(piece_extents):
-        batches[piece_id % workers].append((piece_id, extent))
-    return [batch for batch in batches if batch]
+    total_pieces = len(piece_extents)
+    batch_size = (total_pieces + workers - 1) // workers
+    batches: list[list[tuple[int, list[int]]]] = []
+    for start in range(0, total_pieces, batch_size):
+        end = min(start + batch_size, total_pieces)
+        batch = [(piece_id, piece_extents[piece_id]) for piece_id in range(start, end)]
+        batches.append(batch)
+    return batches
+
+
+def _job_extent_bounds(jobs: list[tuple[int, list[int]]]) -> list[int]:
+    """Return a bounding extent for a worker's assigned pieces."""
+    mins = [10**9, 10**9, 10**9]
+    maxs = [-10**9, -10**9, -10**9]
+    for _, extent in jobs:
+        mins[0] = min(mins[0], extent[0])
+        maxs[0] = max(maxs[0], extent[1])
+        mins[1] = min(mins[1], extent[2])
+        maxs[1] = max(maxs[1], extent[3])
+        mins[2] = min(mins[2], extent[4])
+        maxs[2] = max(maxs[2], extent[5])
+    return [mins[0], maxs[0], mins[1], maxs[1], mins[2], maxs[2]]
 
 
 def _write_piece_batch(
@@ -491,7 +558,8 @@ def _write_piece_batch(
     jobs: list[tuple[int, list[int]]],
 ) -> None:
     """Worker entrypoint: read input once and write a batch of piece files."""
-    source_data = _read_source_data(input_file)
+    bounds = _job_extent_bounds(jobs)
+    source_data = _read_source_data(input_file, extent=bounds)
     _normalize_array_names(source_data)
     _validate_source_data(source_data, input_file)
 

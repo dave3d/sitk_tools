@@ -18,7 +18,7 @@ class TestReadRouting:
         marker = object()
 
         monkeypatch.setattr(svv, "_is_vtk_native_input", lambda _: False)
-        monkeypatch.setattr(svv, "_read_with_simpleitk", lambda _: marker)
+        monkeypatch.setattr(svv, "_read_with_simpleitk", lambda _, extent=None: marker)
 
         def _fail_build_reader(_):
             raise AssertionError("_build_image_reader should not be used for non-VTK input")
@@ -40,7 +40,7 @@ class TestReadRouting:
         monkeypatch.setattr(svv, "_is_vtk_native_input", lambda _: True)
         monkeypatch.setattr(svv, "_build_image_reader", lambda _: DummyReader())
 
-        def _fail_read_with_sitk(_):
+        def _fail_read_with_sitk(_, extent=None):
             raise AssertionError("_read_with_simpleitk should not be used for VTK-native input")
 
         monkeypatch.setattr(svv, "_read_with_simpleitk", _fail_read_with_sitk)
