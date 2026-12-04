@@ -17,6 +17,7 @@ import pytest
     ],
 )
 def test_registration_smoke_test(command):
+    """Run both smoke-test entry points and check their estimated translation."""
     root = Path(__file__).resolve().parent.parent
     result = subprocess.run(
         [sys.executable, *command],

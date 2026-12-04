@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# pylint: disable=wrong-import-position
 """Run the SimpleITK registration smoke test from the repository root."""
 
 from pathlib import Path
