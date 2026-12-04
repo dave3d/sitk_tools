@@ -203,6 +203,15 @@ python split_vtk_volume.py -i <input_image_or_dicom_dir> -o <output.pvti> -nx 2 
 ### `sitk_test.py`
 A smoke-test script that prints Python and SimpleITK version information and exercises a few basic filters (Gaussian source, derivative, intensity rescale).
 
+### `registration_test.py`
+Register two synthetic 2D images with a known translation. Prints the estimated
+fixed-to-moving translation and optimizer result, and exits nonzero if the
+translation error exceeds 0.5 pixels. No input files or viewer are needed.
+```
+python registration_test.py
+python -m sitk_tools.registration_test
+```
+
 ### `vector.py`
 Utility library providing basic 3D vector math: `add`, `subtract`, `dot`, `scale`, `normalize`, `cross`, `length`.
 
