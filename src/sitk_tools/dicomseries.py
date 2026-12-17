@@ -82,7 +82,7 @@ def get_meta_from_file(fname: str, key: str, default: str = "Unknown") -> str:
         return default
 
 
-def build_output_name(
+def build_output_name(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     series_id: str,
     dirname: str,
     suffix: str,
@@ -139,7 +139,9 @@ def ensure_2d_slice(img: sitk.Image) -> sitk.Image:
     return img
 
 
-def read_series_by_joining_slices(fnames: tuple[str, ...]) -> tuple[sitk.Image, str]:
+def read_series_by_joining_slices(  # pylint: disable=too-many-locals
+    fnames: tuple[str, ...],
+) -> tuple[sitk.Image, str]:
     """Read a series by loading each file individually and stacking slices.
 
     If the input files do not all share the same slice geometry, the largest
@@ -205,7 +207,9 @@ def read_series_by_joining_slices(fnames: tuple[str, ...]) -> tuple[sitk.Image, 
 
     direction = first.GetDirection()
     if len(direction) == 4:
-        volume.SetDirection((direction[0], direction[1], 0.0, direction[2], direction[3], 0.0, 0.0, 0.0, 1.0))
+        volume.SetDirection(
+            (direction[0], direction[1], 0.0, direction[2], direction[3], 0.0, 0.0, 0.0, 1.0)
+        )
 
     return volume, selected_fnames[0]
 

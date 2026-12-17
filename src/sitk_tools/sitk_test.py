@@ -25,8 +25,8 @@ def draw_text(img, text="Dave was here", position=(2, 2)):
         SimpleITK.Image: The annotated image.
     """
     try:
-        import numpy as np
-        from PIL import Image, ImageDraw, ImageFont
+        import numpy as np  # pylint: disable=import-outside-toplevel
+        from PIL import Image, ImageDraw, ImageFont  # pylint: disable=import-outside-toplevel
     except ImportError as e:
         raise ImportError("Required libraries not found: numpy and PIL") from e
 

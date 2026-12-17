@@ -411,7 +411,9 @@ def stack_images(  # pylint: disable=too-many-arguments,too-many-positional-argu
     combined = sitk.Cast(first, sitk.sitkFloat32)
     total = len(images)
     for idx, img in enumerate(images[1:], start=2):
-        if logging.getLogger().isEnabledFor(logging.INFO) and (idx <= 5 or idx % 50 == 0 or idx == total):
+        if logging.getLogger().isEnabledFor(logging.INFO) and (
+            idx <= 5 or idx % 50 == 0 or idx == total
+        ):
             logging.info("  resampling image %d/%d", idx, total)
         r = resample_to_reference(
             img, size, spacing, origin, direction, interpolator, default_value
