@@ -13,6 +13,37 @@ import platform
 import SimpleITK as sitk
 
 
+def draw_text(img, text="Dave was here", position=(2, 2)):
+    """Draw text on a SimpleITK image.
+
+    Args:
+        img (SimpleITK.Image): The input image.
+        text (str): The text to draw.
+        position (tuple): The (x, y) position to draw the text.
+
+    Returns:
+        SimpleITK.Image: The annotated image.
+    """
+    try:
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+    except ImportError as e:
+        raise ImportError("Required libraries not found: numpy and PIL") from e
+
+    # img is your 2D SimpleITK image.
+    # Convert to 8-bit for display; this changes the intensity scale.
+    display = sitk.Cast(sitk.RescaleIntensity(img, 0, 225), sitk.sitkUInt8)
+
+    pil_img = Image.fromarray(sitk.GetArrayFromImage(display))
+    draw = ImageDraw.Draw(pil_img)
+    font = ImageFont.load_default()
+
+    draw.text(position, text, fill=255, font=font)  # (x, y) in pixels
+
+    annotated = sitk.GetImageFromArray(np.array(pil_img))
+    annotated.CopyInformation(img)
+    return annotated
+
 def main(argv=None):
     """CLI entry point."""
     _ = argv
@@ -31,10 +62,18 @@ def main(argv=None):
 
     result = sitk.Cast(result, sitk.sitkUInt8)
 
-    cutslice = result[:, :, 64]
+    cut_slice = result[:, :, 64]
+
+    try:
+        mytext = sitk.Version().ExtendedVersionString()
+        mytext = mytext.replace(": ", ":\n    ")
+        annotate_slice = draw_text(cut_slice, mytext)
+    except ImportError as e:
+        print("Failed to annotate slice:", e)
+        annotate_slice = cut_slice
 
     sitk.Show(
-        cutslice,
+        annotate_slice,
         "python "
         + platform.python_version()
         + "; SimpleITK "
