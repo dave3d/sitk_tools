@@ -3,6 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #   "SimpleITK",
+#   "numpy",
 # ]
 # ///
 
@@ -22,9 +23,11 @@ import logging
 import os
 
 import SimpleITK as sitk
+import numpy as np
 
 # Tags of interest to copy into output volumes
 DICOM_TAGS = [
+    "0008|0008",  # image type
     "0008|0020",  # acquisition date
     "0008|0030",  # study time
     "0008|103e",  # series description
@@ -68,18 +71,27 @@ def dump_metadata_from_file(fname: str) -> None:
         print(f"  {k}: {truncated}")
 
 
-def build_output_name(
-    reader: sitk.ImageSeriesReader,
+def get_meta_from_file(fname: str, key: str, default: str = "Unknown") -> str:
+    """Safely retrieve a DICOM metadata value from a single file."""
+    reader = sitk.ImageFileReader()
+    reader.SetFileName(fname)
+    reader.ReadImageInformation()
+    try:
+        return reader.GetMetaData(key)
+    except RuntimeError:
+        return default
+
+
+def build_output_name(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     series_id: str,
     dirname: str,
     suffix: str,
     name_src: int,
+    series_description: str,
+    ac_date: str,
+    patient_name: str,
 ) -> str:
     """Derive the output filename from series metadata or series ID."""
-    series_description = get_meta(reader, "0008|103e", "UnknownSeries")
-    ac_date = get_meta(reader, "0008|0020", "UnknownDate")
-    patient_name = get_meta(reader, "0010|0010", "UnknownName")
-
     if series_description and name_src == 1:
         sd = sanitize_name(series_description)
         pn = sanitize_name(patient_name)
@@ -88,6 +100,118 @@ def build_output_name(
         name = series_id
 
     return os.path.join(dirname, name + suffix)
+
+
+def copy_dicom_tags_from_file(img: sitk.Image, fname: str) -> None:
+    """Copy the DICOM tags of interest from a single source file."""
+    reader = sitk.ImageFileReader()
+    reader.SetFileName(fname)
+    reader.ReadImageInformation()
+
+    for k in DICOM_TAGS:
+        try:
+            v = reader.GetMetaData(k)
+            if v:
+                img.SetMetaData(k, v)
+                logging.debug("  %s: %s", k, v)
+        except RuntimeError:
+            logging.debug("  %s: not found", k)
+
+
+def parse_dicom_position(value: str) -> tuple[float, float, float] | None:
+    """Parse a DICOM ImagePositionPatient value."""
+    parts = value.split("\\")
+    if len(parts) != 3:
+        return None
+
+    try:
+        return (float(parts[0]), float(parts[1]), float(parts[2]))
+    except ValueError:
+        return None
+
+
+def ensure_2d_slice(img: sitk.Image) -> sitk.Image:
+    """Convert a 3D single-slice image to 2D for JoinSeries compatibility."""
+    if img.GetDimension() == 3 and img.GetSize()[2] == 1:
+        size = [img.GetSize()[0], img.GetSize()[1], 0]
+        index = [0, 0, 0]
+        return sitk.Extract(img, size, index)
+    return img
+
+
+def read_series_by_joining_slices(  # pylint: disable=too-many-locals
+    fnames: tuple[str, ...],
+) -> tuple[sitk.Image, str]:
+    """Read a series by loading each file individually and stacking slices.
+
+    If the input files do not all share the same slice geometry, the largest
+    homogeneous group is selected and converted.
+    """
+    if not fnames:
+        raise RuntimeError("No filenames provided for fallback series reading.")
+
+    groups: dict[tuple[int, ...], list[tuple[str, sitk.Image]]] = {}
+
+    for fname in fnames:
+        try:
+            img = sitk.ReadImage(fname)
+        except RuntimeError as exc:
+            raise RuntimeError(f"Failed to read DICOM slice: {fname}") from exc
+
+        img = ensure_2d_slice(img)
+        shape = tuple(sitk.GetArrayFromImage(img).shape)
+        groups.setdefault(shape, []).append((fname, img))
+
+    selected_shape, selected_entries = max(groups.items(), key=lambda item: len(item[1]))
+    if len(groups) > 1:
+        logging.warning(
+            "Fallback series conversion saw %d slice shapes; using the largest "
+            "group %s with %d files.",
+            len(groups),
+            selected_shape,
+            len(selected_entries),
+        )
+
+    selected_fnames = [fname for fname, _ in selected_entries]
+    slices = [img for _, img in selected_entries]
+
+    positions: list[tuple[float, float, float]] = []
+    for fname in selected_fnames:
+        reader = sitk.ImageFileReader()
+        reader.SetFileName(fname)
+        reader.ReadImageInformation()
+        try:
+            pos = parse_dicom_position(reader.GetMetaData("0020|0032"))
+        except RuntimeError:
+            pos = None
+        if pos is not None:
+            positions.append(pos)
+
+    first = slices[0]
+    stacked = np.stack([sitk.GetArrayFromImage(img) for img in slices], axis=0)
+    volume = sitk.GetImageFromArray(stacked)
+
+    spacing = list(first.GetSpacing())
+    spacing.append(1.0)
+    if len(positions) >= 2:
+        z_diffs = [abs(positions[i + 1][2] - positions[i][2]) for i in range(len(positions) - 1)]
+        z_diffs = [diff for diff in z_diffs if diff > 0]
+        if z_diffs:
+            spacing[2] = sorted(z_diffs)[len(z_diffs) // 2]
+    volume.SetSpacing(tuple(spacing))
+
+    origin = list(first.GetOrigin())
+    if len(origin) == 2:
+        origin.append(positions[0][2] if positions else 0.0)
+    volume.SetOrigin(tuple(origin))
+
+    direction = first.GetDirection()
+    if len(direction) == 4:
+        volume.SetDirection(
+            (direction[0], direction[1], 0.0, direction[2], direction[3], 0.0, 0.0, 0.0, 1.0)
+        )
+
+    return volume, selected_fnames[0]
 
 
 def process_series(
@@ -100,26 +224,50 @@ def process_series(
     """Convert a single DICOM series to a volume file."""
     logging.info("Converting series %s (%d files)", series_id, len(fnames))
 
+    metadata_fname = fnames[0]
     isr.SetFileNames(fnames)
-    isr.MetaDataDictionaryArrayUpdateOn()
-    isr.LoadPrivateTagsOn()
-    img = isr.Execute()
+    try:
+        isr.MetaDataDictionaryArrayUpdateOn()
+        isr.LoadPrivateTagsOn()
+        img = isr.Execute()
+    except RuntimeError as exc:
+        logging.warning(
+            "Series reader failed for %s with metadata streaming enabled; retrying "+
+            "without metadata/private-tag streaming. Error: %s",
+            series_id,
+            exc,
+        )
+        isr = sitk.ImageSeriesReader()
+        isr.SetFileNames(fnames)
+        try:
+            img = isr.Execute()
+        except RuntimeError as retry_exc:
+            logging.warning(
+                "Series reader still failed for %s; falling back to per-slice stacking. Error: %s",
+                series_id,
+                retry_exc,
+            )
+            img, metadata_fname = read_series_by_joining_slices(fnames)
     logging.debug("%s", img)
 
     if args.verbose > 1 or args.dict:
-        dump_metadata_from_reader(isr)
+        dump_metadata_from_file(metadata_fname)
 
-    outname = build_output_name(isr, series_id, dirname, args.suffix, args.name_src)
+    series_description = get_meta_from_file(metadata_fname, "0008|103e", "UnknownSeries")
+    ac_date = get_meta_from_file(metadata_fname, "0008|0020", "UnknownDate")
+    patient_name = get_meta_from_file(metadata_fname, "0010|0010", "UnknownName")
 
-    # Copy the DICOM tags of interest into the output image
-    for k in DICOM_TAGS:
-        try:
-            v = isr.GetMetaData(0, k)
-            if v:
-                img.SetMetaData(k, v)
-                logging.debug("  %s: %s", k, v)
-        except RuntimeError:
-            logging.debug("  %s: not found", k)
+    outname = build_output_name(
+        series_id,
+        dirname,
+        args.suffix,
+        args.name_src,
+        series_description,
+        ac_date,
+        patient_name,
+    )
+
+    copy_dicom_tags_from_file(img, metadata_fname)
 
     if os.path.exists(outname):
         logging.warning("%s already exists. Overwriting.", outname)
@@ -128,20 +276,51 @@ def process_series(
     sitk.WriteImage(img, outname, useCompression=True)
 
 
+def series_matches_filter(
+    metadata_fname: str,
+    match_tag: tuple[str, str] | None,
+) -> bool:
+    """Return True when the series metadata satisfies the requested tag filter."""
+    if match_tag is None:
+        return True
+
+    tag_key, expected_value = match_tag
+    actual_value = get_meta_from_file(metadata_fname, tag_key, "")
+    return expected_value in actual_value
+
+
+def get_series_filter_status(
+    metadata_fname: str,
+    match_tag: tuple[str, str] | None,
+) -> tuple[bool, str | None, str | None]:
+    """Return match status and compared values for a series metadata filter."""
+    if match_tag is None:
+        return True, None, None
+
+    tag_key, expected_value = match_tag
+    actual_value = get_meta_from_file(metadata_fname, tag_key, "")
+    return expected_value in actual_value, actual_value, expected_value
+
+
 def get_series_ids(
     isr: sitk.ImageSeriesReader,
     dirname: str,
     recursive: bool,
 ) -> tuple[str, ...]:
     """Return series IDs for a directory, honoring recursive mode when supported."""
-    if recursive:
-        # Newer SimpleITK builds expose recursive scanning on series ID lookup.
-        try:
-            return tuple(isr.GetGDCMSeriesIDs(dirname, False, True, False))
-        except TypeError:
-            pass
+    try:
+        if recursive:
+            # Newer SimpleITK builds expose recursive scanning on series ID lookup.
+            try:
+                return tuple(isr.GetGDCMSeriesIDs(dirname, False, True, False))
+            except TypeError:
+                pass
 
-    return tuple(isr.GetGDCMSeriesIDs(dirname))
+        return tuple(isr.GetGDCMSeriesIDs(dirname))
+    except RuntimeError as exc:
+        # GDCM can throw on malformed/unsupported DICOM data; skip this directory.
+        logging.warning("Skipping %s: %s", dirname, exc)
+        return ()
 
 
 def discover_series(
@@ -179,7 +358,28 @@ def scan_directory(dirname: str, args: argparse.Namespace) -> None:
         print(f"\nSeries: {series_id}  ({len(fnames)} files)  from {series_dir}")
         logging.debug("  Files: %s", fnames)
 
+        match_ok, actual_value, expected_value = get_series_filter_status(
+            fnames[0], args.match_tag
+        )
+        if args.match_tag:
+            tag_key = args.match_tag[0]
+            status = "MATCH" if match_ok else "NO MATCH"
+            print(
+                f"  Filter {status}: {tag_key} actual='{actual_value}' "
+                f"expected contains '{expected_value}'"
+            )
+
         if args.convert and len(fnames) >= args.thickness:
+            if not match_ok:
+                tag_key = args.match_tag[0]
+                logging.info(
+                    "Skipping series %s due to tag mismatch: %s='%s' (expected '%s')",
+                    series_id,
+                    tag_key,
+                    actual_value,
+                    expected_value,
+                )
+                continue
             process_series(isr, series_id, fnames, dirname, args)
         elif args.dict and len(fnames) >= args.thickness:
             dump_metadata_from_file(fnames[0])
@@ -210,6 +410,16 @@ def parse_args(argv=None) -> argparse.Namespace:
         choices=["desc", "series"],
         help="Output naming source: 'desc' (series description) or 'series' (series ID).",
     )
+    parser.add_argument(
+        "--match-tag",
+        nargs=2,
+        metavar=("KEY", "VALUE"),
+        default=None,
+        help=(
+            "Only convert series when DICOM tag KEY equals VALUE "
+            "(for example: --match-tag 0008|0008 ORIGINAL\\PRIMARY)."
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -232,6 +442,8 @@ def main(argv=None) -> int:
     logging.info("convert:    %s", args.convert)
     logging.info("suffix:     %s", args.suffix)
     logging.info("min thickness: %d", args.thickness)
+    if args.match_tag:
+        logging.info("match tag:  %s == %s", args.match_tag[0], args.match_tag[1])
 
     for dirname in args.directories:
         scan_directory(dirname, args)

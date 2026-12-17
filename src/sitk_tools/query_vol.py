@@ -81,7 +81,8 @@ def main(argv=None):
     )
     parser.add_argument(
         "input",
-        help="Input image file."
+        nargs="+",
+        help="Input image file(s)."
     )
     parser.add_argument(
         "-b", "--bins",
@@ -116,23 +117,25 @@ def main(argv=None):
     if args.range is not None and args.range[0] >= args.range[1]:
         parser.error("--range MIN must be less than MAX")
 
-    try:
-        in_img = sitk.ReadImage(args.input)
-    except RuntimeError:
-        print("Error: unable to read", args.input)
-        return 1
+    status = 0
+    for input_file in args.input:
+        try:
+            in_img = sitk.ReadImage(input_file)
+        except RuntimeError:
+            print("Error: unable to read", input_file)
+            status = 1
+            continue
 
-
-    print()
-    print("File:      ", args.input)
-    query_vol(
-        in_img,
-        not args.no_histogram,
-        nbins=args.bins,
-        img_range=args.range,
-        chart_width=args.chart_width,
-    )
-    return 0
+        print()
+        print("File:      ", input_file)
+        query_vol(
+            in_img,
+            not args.no_histogram,
+            nbins=args.bins,
+            img_range=args.range,
+            chart_width=args.chart_width,
+        )
+    return status
 
 
 if __name__ == "__main__":

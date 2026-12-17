@@ -396,19 +396,28 @@ def stack_images(  # pylint: disable=too-many-arguments,too-many-positional-argu
 
     For a single image this is a straightforward resample.
     """
-    resampled = [
-        resample_to_reference(
-            img, size, spacing, origin, direction, interpolator, default_value
-        )
-        for img in images
-    ]
+    if not images:
+        raise ValueError("No input images were provided for stacking.")
 
-    if len(resampled) == 1:
-        return resampled[0]
+    # Stream one image at a time to avoid holding every resampled volume in memory.
+    first = resample_to_reference(
+        images[0], size, spacing, origin, direction, interpolator, default_value
+    )
+
+    if len(images) == 1:
+        return first
 
     # Combine with max in float32 to avoid precision loss, and keep float output.
-    combined = sitk.Cast(resampled[0], sitk.sitkFloat32)
-    for r in resampled[1:]:
+    combined = sitk.Cast(first, sitk.sitkFloat32)
+    total = len(images)
+    for idx, img in enumerate(images[1:], start=2):
+        if logging.getLogger().isEnabledFor(logging.INFO) and (
+            idx <= 5 or idx % 50 == 0 or idx == total
+        ):
+            logging.info("  resampling image %d/%d", idx, total)
+        r = resample_to_reference(
+            img, size, spacing, origin, direction, interpolator, default_value
+        )
         combined = sitk.Maximum(combined, sitk.Cast(r, sitk.sitkFloat32))
     return combined
 

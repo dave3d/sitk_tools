@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 vtk = ["vtk"]
+pillow = ["pillow"]
 dev = ["pytest"]
 
 [project.scripts]
