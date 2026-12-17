@@ -24,6 +24,7 @@ def draw_text(img, text="Dave was here", position=(2, 2)):
     Returns:
         SimpleITK.Image: The annotated image.
     """
+    # Keep optional annotation dependencies lazy so the viewer works without them.
     try:
         import numpy as np  # pylint: disable=import-outside-toplevel
         from PIL import Image, ImageDraw, ImageFont  # pylint: disable=import-outside-toplevel
